@@ -1,0 +1,5 @@
+typ/e
+Copyright 2026 SYC (sycore.dev)
+
+This product uses llama.cpp (MIT License) and downloads the Gemma 4 models
+(Apache License 2.0, by Google) from Hugging Face at runtime.

@@ -1,0 +1,15 @@
+/install.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+/syc
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+/version
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+/*.md
+  Content-Type: text/plain; charset=utf-8
+/LICENSE
+  Content-Type: text/plain; charset=utf-8
+/NOTICE
+  Content-Type: text/plain; charset=utf-8

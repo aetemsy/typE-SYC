@@ -1,0 +1,844 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# typ/e - a local AI chat for Termux (by s/c, sycore.dev)
+# Runs a Gemma model completely on the phone with llama.cpp. After the model download,
+# nothing you type leaves the phone. Privacy notes: SITE_URL/PRIVACY.md
+#
+# Start: syc        Commands inside the chat: /help
+
+SYC_VERSION="0.3.0"
+APP_TITLE="typ/e"
+SITE_URL="https://type.lab.sycore.dev"                     # install.sh, syc, version, PRIVACY.md are served here
+LEGAL_URL="https://sycore.dev/legal"                         # legal notice (Impressum)
+
+set -uo pipefail
+
+# ---------------------------------------------------------------- paths
+DATA="${SYC_HOME:-$HOME/.syc}"
+CONF="$DATA/config"
+SYSFILE="$DATA/system.txt"
+TPL_DIR="$DATA/templates"
+CHAT_DIR="$DATA/chats"
+EXP_DEFAULT="$DATA/exports"
+CHAT_PID="$HOME/.gemma_chat.pid"        # other scripts (e.g. a newsletter job) can wait while this exists
+
+# ---------------------------------------------------------------- models
+# id | Hugging Face repo | file | rough RAM need in MB (model + 8k context) | name | download size
+MODELS=(
+  "e2b|ggml-org/gemma-4-E2B-it-GGUF|gemma-4-E2B-it-Q4_0.gguf|3800|Gemma 4 E2B|2.8 GB"
+  "e4b|ggml-org/gemma-4-E4B-it-GGUF|gemma-4-E4B-it-Q4_0.gguf|5600|Gemma 4 E4B|4.6 GB"
+)
+
+# ---------------------------------------------------------------- look
+E=$'\e'
+B="$E[1m"; D="$E[2m"; I="$E[3m"; RS="$E[0m"
+C1="$E[38;5;81m"   # accent (cyan-blue)
+C2="$E[38;5;114m"  # user (green)
+C3="$E[38;5;179m"  # warnings (amber)
+C4="$E[38;5;203m"  # errors (red)
+CODEBG="$E[48;5;236m"
+
+# ---------------------------------------------------------------- settings
+declare -A CFG=(
+  [ui]=""            # de | en  (empty = phone language)
+  [name]="Gemma"     # name shown for the assistant
+  [lang]=""          # answer language, empty = same as ui
+  [length]="normal"  # short | normal | long | max
+  [think]="0"        # 1 = model thinks before answering (slower, often better)
+  [model]="auto"     # auto | e2b | e4b
+  [temp]="0.7"       # creativity 0.0 - 1.5
+  [ctx]="8192"       # context size (memory of the chat)
+  [threads]="4"
+  [export]=""        # folder for /save (empty = ~/.syc/exports)
+  [ramcheck]="1"     # 1 = warn when free RAM is too low
+  [statusbar]="1"    # 1 = status line at the top (state, speed, RAM, battery)
+  [guard]="1"        # 1 = heat and RAM protection while the AI works
+  [hotpause]="42"    # battery °C: the AI takes short breaks
+  [hotstop]="45"     # battery °C: the answer is stopped
+)
+CFG_KEYS=(ui name lang length think model temp ctx threads export ramcheck statusbar guard hotpause hotstop)
+
+load_config() {
+  local k v
+  [ -f "$CONF" ] || return 0
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[a-z]+$ ]] || continue
+    [ -n "${CFG[$k]+x}" ] && CFG[$k]=$v
+  done < "$CONF"
+}
+save_config() {
+  local k
+  mkdir -p "$DATA"
+  for k in "${CFG_KEYS[@]}"; do printf '%s=%s\n' "$k" "${CFG[$k]}"; done > "$CONF"
+}
+
+phone_lang() {
+  local l
+  l=$(getprop persist.sys.locale 2>/dev/null || true)
+  [ -n "$l" ] || l=${LANG:-en}
+  case "$l" in de*) echo de ;; *) echo en ;; esac
+}
+UI=en
+L() { if [ "$UI" = de ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }   # L "deutsch" "english"
+
+answer_lang() {
+  local l=${CFG[lang]}
+  [ -n "$l" ] || l=$(L "Deutsch" "English")
+  echo "$l"
+}
+default_system() {
+  if [ "$UI" = de ]; then
+    printf '%s' "Du bist ein hilfreicher Assistent auf einem Handy. Antworte klar und gut gegliedert. Nutze Markdown (Überschriften, **fett**, Listen, Codeblöcke), wenn es hilft. Wenn du etwas nicht weißt, sag es offen."
+  else
+    printf '%s' "You are a helpful assistant on a phone. Answer clearly and well structured. Use Markdown (headings, **bold**, lists, code blocks) when it helps. If you don't know something, say so."
+  fi
+}
+
+# ---------------------------------------------------------------- templates
+# Built-in templates live here (in the app language). Your own ones are files in ~/.syc/templates.
+# A name starting with "!" means: do not add the answer language (the template sets it itself).
+builtin_templates() {   # prints "name<TAB>instruction" lines
+  if [ "$UI" = de ]; then
+    printf '%s\t%s\n' \
+      "Standard" "$(default_system)" \
+      "!Übersetzer" "Du bist ein Übersetzer. Übersetze jeden Text, den ich schicke, ins Deutsche (ist er schon Deutsch, ins Englische). Gib nur die Übersetzung aus, ohne Erklärung." \
+      "E-Mail" "Du hilfst beim Schreiben von E-Mails. Ich beschreibe kurz, worum es geht. Du schreibst eine fertige, höfliche E-Mail mit Betreffzeile. Frag nach, wenn wichtige Angaben fehlen." \
+      "Zusammenfassen" "Fasse jeden Text, den ich schicke, zusammen: zuerst ein Satz mit dem Kern, dann die wichtigsten Punkte als Liste. Erfinde nichts." \
+      "Einfach erklären" "Erkläre alles so einfach, dass es ein 12-jähriges Kind versteht. Nutze Beispiele aus dem Alltag. Kurze Sätze." \
+      "Korrekturlesen" "Korrigiere Rechtschreibung, Grammatik und Zeichensetzung im Text, den ich schicke. Gib zuerst den korrigierten Text aus, dann eine kurze Liste der wichtigsten Änderungen." \
+      "Code-Hilfe" "Du bist ein erfahrener Programmierer. Antworte mit lauffähigem Code in Codeblöcken und erkläre kurz, was er tut. Weise auf Risiken hin." \
+      "Brainstorming" "Hilf mir beim Ideensammeln. Gib zu jeder Frage 8 bis 10 kurze, unterschiedliche Ideen als Liste, auch ungewöhnliche."
+  else
+    printf '%s\t%s\n' \
+      "Standard" "$(default_system)" \
+      "!Translator" "You are a translator. Translate every text I send into English (if it is already English, into German). Output only the translation." \
+      "E-mail" "You help write e-mails. I briefly describe the topic, you write a complete, polite e-mail with a subject line. Ask if important details are missing." \
+      "Summarize" "Summarize every text I send: first one sentence with the core, then the key points as a list. Do not invent anything." \
+      "Explain simply" "Explain everything so simply that a 12-year-old understands it. Use everyday examples. Short sentences." \
+      "Proofread" "Correct spelling, grammar and punctuation in the text I send. First output the corrected text, then a short list of the main changes." \
+      "Code help" "You are an experienced programmer. Answer with working code in code blocks and briefly explain what it does. Point out risks." \
+      "Brainstorming" "Help me collect ideas. For every question give 8 to 10 short, different ideas as a list, including unusual ones."
+  fi
+}
+make_templates() {   # remove the built-in files that version 0.1.0 created (they are built in now)
+  local n
+  mkdir -p "$TPL_DIR"
+  for n in "01 Standard" "02 Übersetzer" "02 Translator" "03 E-Mail" "03 E-mail" "04 Zusammenfassen" "04 Summarize" \
+           "05 Einfach erklären" "05 Explain simply" "06 Korrekturlesen" "06 Proofread" "07 Code-Hilfe" "07 Code help" \
+           "08 Brainstorming"; do
+    rm -f "$TPL_DIR/$n.txt"
+  done
+}
+
+# ---------------------------------------------------------------- small helpers
+say()  { printf '%s\n' "$*"; }
+pad()  { local s=$1; printf '%s%*s' "$s" $(( $2 > ${#s} ? $2 - ${#s} : 0 )) ''; }   # pads by characters, not bytes
+info() { printf '%s\n' "${D}$*${RS}"; }
+warn() { printf '%s\n' "${C3}$*${RS}"; }
+err()  { printf '%s\n' "${C4}$*${RS}"; }
+cols() { local c; c=$(stty size 2>/dev/null | cut -d' ' -f2); [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -gt 10 ] && echo "$c" || echo 60; }
+ask()  { local a; IFS= read -r -e -p "$1" a || a=""; printf '%s' "$a"; }
+
+mem_mb() {   # $1 = MemTotal | MemAvailable
+  awk -v k="$1:" '$1 == k { printf "%d", $2 / 1024 }' /proc/meminfo 2>/dev/null || true
+}
+model_line() {   # $1 = id -> the MODELS entry
+  local m
+  for m in "${MODELS[@]}"; do [ "${m%%|*}" = "$1" ] && { echo "$m"; return 0; }; done
+  return 1
+}
+pick_model() {   # -> id
+  local id=${CFG[model]} tot
+  if [ "$id" = auto ]; then
+    tot=$(mem_mb MemTotal)
+    if [ -n "$tot" ] && [ "$tot" -ge 9500 ]; then id=e4b; else id=e2b; fi
+  fi
+  echo "$id"
+}
+model_file() {   # $1 = id -> local path if downloaded
+  local m repo file
+  m=$(model_line "$1") || return 1
+  IFS='|' read -r _ repo file _ _ <<< "$m"
+  ls "$HOME/.cache/huggingface/hub/models--${repo//\//--}/snapshots/"*/"$file" 2>/dev/null | head -1
+}
+
+# ---------------------------------------------------------------- markdown rendering
+IN_CODE=0
+inline_md() {   # inline formatting of one line (also turns simple LaTeX like $\rightarrow$ into symbols)
+  sed -E \
+    -e 's/\$?\\(rightarrow|to)\$?/→/g; s/\$?\\leftarrow\$?/←/g; s/\$?\\Rightarrow\$?/⇒/g; s/\$?\\leftrightarrow\$?/↔/g' \
+    -e 's/\$?\\times\$?/×/g; s/\$?\\cdot\$?/·/g; s/\$?\\(le|leq)\$?/≤/g; s/\$?\\(ge|geq)\$?/≥/g' \
+    -e 's/\$?\\(neq|ne)\$?/≠/g; s/\$?\\approx\$?/≈/g; s/\$?\\pm\$?/±/g; s/\$?\\infty\$?/∞/g; s/\$?\\checkmark\$?/✓/g' \
+    -e "s/\`([^\`]+)\`/${C1}\1${RS}/g" \
+    -e "s/\*\*\*([^*]+)\*\*\*/${B}${I}\1${RS}/g" \
+    -e "s/\*\*([^*]+)\*\*/${B}\1${RS}/g" \
+    -e "s/__([^_]+)__/${B}\1${RS}/g" \
+    -e "s/(^|[^*[:alnum:]])\*([^* ][^*]*)\*/\1${I}\2${RS}/g" \
+    -e "s/(^|[^_[:alnum:]])_([^_ ][^_]*)_([^_[:alnum:]]|$)/\1${I}\2${RS}\3/g" \
+    -e "s/~~([^~]+)~~/${E}[9m\1${RS}/g" \
+    -e "s/\[([^]]+)\]\(([^)]+)\)/${E}[4m\1${RS}${D} (\2)${RS}/g" <<< "$1"
+}
+RX_FENCE='^[[:space:]]*```'
+RX_HEAD='^(#{1,6})[[:space:]]+(.*)$'
+RX_HR='^[[:space:]]*([-*_][[:space:]]*){3,}$'
+RX_QUOTE='^>[[:space:]]?(.*)$'
+RX_TASK='^([[:space:]]*)[-*+][[:space:]]+\[([xX ])\][[:space:]]+(.*)$'
+RX_BULLET='^([[:space:]]*)[-*+][[:space:]]+(.*)$'
+RX_NUM='^([[:space:]]*)([0-9]+)[.)][[:space:]]+(.*)$'
+RX_TABLE='^[[:space:]]*\|.*\|[[:space:]]*$'
+RX_TSEP='^[[:space:]|:-]+$'
+render_line() {   # one complete line of the answer -> formatted
+  local l=$1 ind rest w
+  if [[ "$l" =~ $RX_FENCE ]]; then
+    if [ "$IN_CODE" = 0 ]; then
+      IN_CODE=1; rest=${l#*\`\`\`}
+      printf '%s' "${D}┌─ ${rest:-code} ${RS}"
+    else
+      IN_CODE=0; printf '%s' "${D}└─${RS}"
+    fi
+    return
+  fi
+  if [ "$IN_CODE" = 1 ]; then printf '%s' "${D}│${RS}${CODEBG} ${l} ${RS}"; return; fi
+  if [[ "$l" =~ $RX_HEAD ]]; then
+    rest=${BASH_REMATCH[2]//\*\*/}; rest=$(inline_md "$rest")
+    if [ "${#BASH_REMATCH[1]}" -le 2 ]; then printf '%s' "${B}${C1}${rest//${RS}/${RS}${B}${C1}}${RS}"
+    else printf '%s' "${B}${rest//${RS}/${RS}${B}}${RS}"; fi
+    return
+  fi
+  if [[ "$l" =~ $RX_HR ]]; then
+    w=$(cols); printf '%s' "${D}$(printf '─%.0s' $(seq 1 $(( w > 40 ? 40 : w ))))${RS}"; return
+  fi
+  if [[ "$l" =~ $RX_QUOTE ]]; then printf '%s' "${D}│${RS} ${I}$(inline_md "${BASH_REMATCH[1]}")${RS}"; return; fi
+  if [[ "$l" =~ $RX_TASK ]]; then
+    ind=${BASH_REMATCH[1]}
+    if [ "${BASH_REMATCH[2]}" = " " ]; then printf '%s' "$ind☐ $(inline_md "${BASH_REMATCH[3]}")"
+    else printf '%s' "$ind${C2}☑${RS} ${D}$(inline_md "${BASH_REMATCH[3]}")${RS}"; fi
+    return
+  fi
+  if [[ "$l" =~ $RX_BULLET ]]; then
+    ind=${BASH_REMATCH[1]}
+    if [ "${#ind}" -ge 2 ]; then printf '%s' "$ind${C1}◦${RS} $(inline_md "${BASH_REMATCH[2]}")"
+    else printf '%s' "$ind${C1}•${RS} $(inline_md "${BASH_REMATCH[2]}")"; fi
+    return
+  fi
+  if [[ "$l" =~ $RX_NUM ]]; then
+    printf '%s' "${BASH_REMATCH[1]}${C1}${BASH_REMATCH[2]}.${RS} $(inline_md "${BASH_REMATCH[3]}")"; return
+  fi
+  if [[ "$l" =~ $RX_TABLE ]]; then
+    if [[ "$l" =~ $RX_TSEP ]]; then rest=${l//-/─}; rest=${rest//:/─}; rest=${rest//|/┼}; printf '%s' "${D}${rest}${RS}"
+    else rest=$(inline_md "$l"); printf '%s' "${rest//|/${D}│${RS}}"; fi
+    return
+  fi
+  inline_md "$l" | tr -d '\n'
+}
+
+# live output: text appears token by token; a finished line is redrawn with formatting
+LINE=""
+LIVE_COLS=60
+finish_line() {
+  local n=${#LINE} rows
+  rows=$(( n == 0 ? 1 : (n - 1) / LIVE_COLS + 1 ))
+  [ "$rows" -le 1 ] || printf '%s' "$E[$(( rows - 1 ))A"
+  printf '\r%s' "$E[J"
+  render_line "$LINE"
+  printf '\n'
+  LINE=""
+}
+feed() {   # $1 = new text from the model
+  local p=$1 seg
+  while [[ "$p" == *$'\n'* ]]; do
+    seg=${p%%$'\n'*}
+    printf '%s' "$seg"; LINE+=$seg
+    finish_line
+    p=${p#*$'\n'}
+  done
+  if [ -n "$p" ]; then printf '%s' "$p"; LINE+=$p; fi
+}
+
+# ---------------------------------------------------------------- status line and protection
+# A background loop draws line 1 of the screen (it does not scroll) every 2 seconds and
+# protects the phone: too hot -> short pauses, even hotter or RAM almost full -> stop the answer.
+STATUS_PID=""
+set_state() {   # $1 = load|idle|think|write ; keeps the time of the last token
+  [ -n "${WORK:-}" ] || return 0
+  printf '%s|%s|%s|%s\n' "$1" "$(date +%s)" "${SRV:-}" "${GEN_PID:-}" > "$WORK/st.tmp" && mv -f "$WORK/st.tmp" "$WORK/st"
+}
+term_rows() { local r; r=$(stty size < /dev/tty 2>/dev/null | cut -d' ' -f1); [[ "$r" =~ ^[0-9]+$ ]] && echo "$r" || echo 0; }
+status_loop() {
+  local rows last_rows=0 now st since srv gen tmp="" pct="" plug="" bt=0 line w tot avail paused=0 msg col
+  trap '[ -z "${srv:-}" ] || kill -CONT "$srv" 2>/dev/null; exit 0' TERM
+  while :; do
+    rows=$(term_rows)
+    if [ "$rows" -gt 5 ] && [ "$rows" != "$last_rows" ]; then printf '%s' "$E""7$E[2;${rows}r$E""8"; last_rows=$rows; fi
+    now=$(date +%s)
+    IFS='|' read -r st since srv gen < "$WORK/st" 2>/dev/null || { st=load; since=$now; }
+    if [ $(( now - bt )) -ge 10 ] && command -v termux-battery-status >/dev/null 2>&1; then
+      bt=$now
+      IFS=$'\t' read -r tmp pct plug < <(timeout 6 termux-battery-status 2>/dev/null \
+        | jq -r '[(.temperature // "" | tostring), (.percentage // "" | tostring), (.plugged // "")] | @tsv' 2>/dev/null) || true
+    fi
+    tot=$(mem_mb MemTotal); avail=$(mem_mb MemAvailable)
+    msg=""
+    # protection, only while the AI works
+    if [ "${CFG[guard]}" = 1 ] && { [ "$st" = think ] || [ "$st" = write ]; }; then
+      if [ -n "$avail" ] && [ "$avail" -lt 350 ]; then
+        echo ram > "$WORK/reason"; [ -z "$gen" ] || kill "$gen" 2>/dev/null; msg="ram"
+      elif [ -n "$tmp" ] && awk -v t="$tmp" -v l="${CFG[hotstop]}" 'BEGIN{exit !(t >= l)}'; then
+        echo "hot $tmp" > "$WORK/reason"; [ -z "$gen" ] || kill "$gen" 2>/dev/null; msg="hot"
+      elif [ -n "$tmp" ] && [ -n "$srv" ] && awk -v t="$tmp" -v l="${CFG[hotpause]}" 'BEGIN{exit !(t >= l)}'; then
+        if [ "$paused" = 0 ]; then kill -STOP "$srv" 2>/dev/null; paused=1; else kill -CONT "$srv" 2>/dev/null; paused=0; fi
+        [ "$paused" = 0 ] || msg="pause"
+      fi
+    fi
+    if [ "$paused" = 1 ] && [ "$msg" != pause ]; then kill -CONT "$srv" 2>/dev/null; paused=0; fi
+    case "$msg:$st" in
+      ram:*)   line="${C4}■ $(L "gestoppt: RAM fast voll" "stopped: RAM almost full")" ;;
+      hot:*)   line="${C4}■ $(L "gestoppt: zu heiß" "stopped: too hot")" ;;
+      pause:*) line="${C3}⏸ $(L "kühlt ab" "cooling down")" ;;
+      *:load)  line="${C3}◌ $(L "lädt" "loading")" ;;
+      *:idle)  line="${C2}● $(L "bereit" "ready")" ;;
+      *:think|*:write)
+        if [ $(( now - since )) -ge 30 ]; then line="${C3}⚠ $(L "keine Ausgabe seit" "no output for") $(( now - since ))s"
+        elif [ "$st" = think ]; then line="${C1}◐ $(L "denkt nach" "thinking")"
+        else line="${C1}◑ $(L "schreibt" "writing")"; fi ;;
+      *) line="${D}·" ;;
+    esac
+    line+="${RS}${D}"
+    [ -z "$avail" ] || line+=" · RAM $(awk -v a="$avail" 'BEGIN{printf "%.1f", a/1024}')/$(awk -v a="$tot" 'BEGIN{printf "%.0f", a/1024}') GB"
+    if [ -n "$tmp" ]; then
+      col=""
+      awk -v t="$tmp" -v l="${CFG[hotpause]}" 'BEGIN{exit !(t >= l - 3)}' && col=$C3
+      line+=" · ${col}🌡$(printf '%.0f' "$tmp" 2>/dev/null)°C${RS}${D}"
+    fi
+    [ -z "$pct" ] || line+=" · 🔋${pct}%$( [ "$plug" = UNPLUGGED ] || [ -z "$plug" ] || printf '⚡')"
+    line+="${RS}"
+    printf '%s' "$E""7$E[1;1H$E[2K ${line}$E""8"
+    sleep 2
+  done
+}
+start_status() {
+  [ "${CFG[statusbar]}" = 1 ] || return 0
+  local rows; rows=$(term_rows)
+  [ "$rows" -gt 5 ] || return 0
+  printf '%s' "$E""7$E[2;${rows}r$E""8"
+  status_loop & STATUS_PID=$!
+}
+stop_status() {
+  [ -n "$STATUS_PID" ] || return 0
+  kill "$STATUS_PID" 2>/dev/null; wait "$STATUS_PID" 2>/dev/null; STATUS_PID=""
+  printf '%s' "$E""7$E[r$E[1;1H$E[2K$E""8"
+}
+
+# ---------------------------------------------------------------- model server
+SRV=""; PORT=""; RUN_MODEL=""; RUN_THINK=""; RUN_CTX=""
+stop_server() {
+  if [ -n "$SRV" ]; then kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; fi
+  SRV=""
+}
+start_server() {
+  local id m repo file need name path free i args=()
+  id=$(pick_model)
+  m=$(model_line "$id") || { err "Unknown model: $id"; return 1; }
+  local size
+  IFS='|' read -r _ repo file need name size <<< "$m"
+  # RAM check
+  free=$(mem_mb MemAvailable)
+  if [ "${CFG[ramcheck]}" = 1 ] && [ -n "$free" ] && [ "$free" -lt "$need" ]; then
+    warn "$(L "Wenig freier Arbeitsspeicher: ${free} MB frei, ${name} braucht etwa ${need} MB." \
+              "Low free memory: ${free} MB free, ${name} needs about ${need} MB.")"
+    warn "$(L "Andere Apps schließen oder in /settings das kleinere Modell wählen." \
+              "Close other apps or choose the smaller model in /settings.")"
+    [ "$(ask "$(L "Trotzdem starten? (j/N) " "Start anyway? (y/N) ")")" = "$(L j y)" ] || return 1
+  fi
+  PORT=8181
+  for (( i = 0; i < 20; i++ )); do
+    curl -s --max-time 1 "http://127.0.0.1:$PORT" >/dev/null 2>&1 && PORT=$((PORT + 1)) || break
+  done
+  path=$(model_file "$id")
+  if [ -n "$path" ]; then args=(-m "$path")
+  else
+    warn "$(L "$name wird einmalig heruntergeladen ($size)." "$name is downloaded once ($size).")"
+    info "$(L "Bitte WLAN nutzen. Das dauert je nach Netz einige Minuten." "Please use Wi-Fi. This takes a few minutes.")"
+    args=(-hf "$repo:Q4_0" --no-mmproj)
+  fi
+  set_state load
+  printf '%s' "${D}$(L "Lade" "Loading") ${name} "
+  llama-server "${args[@]}" -t "${CFG[threads]}" -c "${CFG[ctx]}" -np 1 \
+    --host 127.0.0.1 --port "$PORT" > "$DATA/server.log" 2>&1 &
+  SRV=$!
+  for (( i = 0; i < 3600; i++ )); do
+    if curl -fs --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok"'; then
+      printf '%s\n' " $(L "bereit" "ready") (${i}s)${RS}"
+      RUN_MODEL=$id; RUN_CTX=${CFG[ctx]}
+      set_state idle
+      return 0
+    fi
+    if ! kill -0 "$SRV" 2>/dev/null; then
+      printf '%s\n' "$RS"; err "$(L "Das Modell ist nicht gestartet:" "The model did not start:")"
+      tail -n 6 "$DATA/server.log"; SRV=""; return 1
+    fi
+    if [ $(( i % 2 )) -eq 0 ]; then printf '.'; fi
+    sleep 1
+  done
+  err "Timeout"; stop_server; return 1
+}
+ensure_server() {   # restart when a setting that needs it changed
+  if [ -n "$SRV" ] && kill -0 "$SRV" 2>/dev/null && [ "$RUN_MODEL" = "$(pick_model)" ] \
+     && [ "$RUN_CTX" = "${CFG[ctx]}" ]; then return 0; fi
+  stop_server
+  start_server
+}
+
+# ---------------------------------------------------------------- chat state
+CHAT_ID=""; LAST=""; LAST_THINK=""
+new_chat() {   # $1 = system prompt of a template (optional), $2 = "nolang" to not add the answer language
+  mkdir -p "$CHAT_DIR"
+  CHAT_ID=$(date +%Y%m%d-%H%M%S)
+  local s=${1:-} hint=true
+  [ "${2:-}" != nolang ] || hint=false
+  [ -n "$s" ] || s=$(cat "$SYSFILE" 2>/dev/null || default_system)
+  jq -n --arg s "$s" --argjson h "$hint" '{title: "", system: $s, hint: $h, messages: []}' > "$WORK/chat.json"
+  LAST=""; LAST_THINK=""
+}
+save_chat_state() {
+  [ "$(jq '.messages | length' "$WORK/chat.json")" -gt 0 ] || return 0
+  cp "$WORK/chat.json" "$CHAT_DIR/$CHAT_ID.json"
+}
+max_tokens() {   # answer length (+ room for thinking when it is on)
+  local n
+  case "${CFG[length]}" in short) n=400 ;; long) n=2500 ;; max) n=$(( ${CFG[ctx]} / 2 )) ;; *) n=1200 ;; esac
+  [ "${CFG[think]}" != 1 ] || n=$(( n + 2000 ))
+  [ "$n" -le $(( ${CFG[ctx]} * 3 / 4 )) ] || n=$(( ${CFG[ctx]} * 3 / 4 ))
+  echo "$n"
+}
+length_hint() {
+  case "${CFG[length]}" in
+    short) L "Antworte kurz, höchstens etwa 5 Sätze." "Answer briefly, about 5 sentences at most." ;;
+    long|max) L "Antworte ausführlich und vollständig." "Answer in detail and completely." ;;
+    *) printf '' ;;
+  esac
+}
+
+GEN_PID=""; GENERATING=0; STOPPED=0
+on_int() {
+  if [ "$GENERATING" = 1 ]; then
+    STOPPED=1; [ -z "$GEN_PID" ] || kill "$GEN_PID" 2>/dev/null
+  else
+    printf '\n%s\n%s' "${D}$(L "Beenden mit /exit" "Quit with /exit")${RS}" "${B}${C2}› ${RS}"
+  fi
+}
+
+send() {   # $1 = user text
+  local q=$1 sys req data out rc ct sp nthink=0 started=0 speed="" t0 maxchars
+  ensure_server || return 1
+  maxchars=$(( ${CFG[ctx]} * 3 - $(max_tokens) * 3 ))
+  jq --arg q "$q" '.messages += [{role: "user", content: $q}]
+      | if (.title == "") then .title = ($q | gsub("\n"; " ") | .[0:60]) else . end' \
+    "$WORK/chat.json" > "$WORK/c2" && mv "$WORK/c2" "$WORK/chat.json"
+  sys=$(jq -r .system "$WORK/chat.json")
+  if [ "$(jq -r 'if .hint == false then "no" else "yes" end' "$WORK/chat.json")" = yes ]; then
+    sys+=$'\n'"$(L "Antworte immer auf" "Always answer in") $(answer_lang). $(length_hint)"
+  else
+    sys+=$'\n'"$(length_hint)"
+  fi
+  # keep the newest messages that fit into the context
+  jq --arg s "$sys" --argjson n "$(max_tokens)" --argjson mc "$maxchars" --argjson t "${CFG[temp]}" \
+     --argjson th "$( [ "${CFG[think]}" = 1 ] && echo true || echo false)" '
+      .messages as $m
+      | (reduce range(($m|length)-1; -1; -1) as $i ({sum: 0, keep: []};
+           if (.sum + ($m[$i].content|length)) > $mc and (.keep|length) > 0 then .
+           else {sum: (.sum + ($m[$i].content|length)), keep: ([$m[$i]] + .keep)} end)).keep as $k
+      | {messages: ([{role: "system", content: $s}] + $k), stream: true, max_tokens: $n, temperature: $t,
+         chat_template_kwargs: {enable_thinking: $th}}' "$WORK/chat.json" > "$WORK/req.json"
+
+  printf '\n%s\n' "${B}${C1}● ${CFG[name]}${RS}"
+  LINE=""; IN_CODE=0; LIVE_COLS=$(cols); LAST=""; LAST_THINK=""
+  GENERATING=1; STOPPED=0; t0=$SECONDS; rm -f "$WORK/reason"
+  local fin=""
+  exec 3< <(curl -sN --max-time 3600 -H 'Content-Type: application/json' \
+              --data-binary @"$WORK/req.json" "http://127.0.0.1:$PORT/v1/chat/completions")
+  GEN_PID=$!
+  set_state think
+  while IFS= read -r data <&3; do
+    data=${data%$'\r'}
+    [[ "$data" == data:* ]] || continue
+    data=${data#data: }
+    [ "$data" = "[DONE]" ] && break
+    out=$(jq -j '((.choices[0].delta.reasoning_content // "") + "\u001f" + (.choices[0].delta.content // "")
+                 + "\u001f" + ((.timings.predicted_per_second // "") | tostring)
+                 + "\u001f" + (.choices[0].finish_reason // "") + "\u001fEND")' <<< "$data" 2>/dev/null) || continue
+    rc=${out%%$'\x1f'*}; out=${out#*$'\x1f'}
+    ct=${out%%$'\x1f'*}; out=${out#*$'\x1f'}
+    sp=${out%%$'\x1f'*}; out=${out#*$'\x1f'}
+    [ -z "${out%%$'\x1f'*}" ] || fin=${out%%$'\x1f'*}
+    [ -z "$sp" ] || speed=$sp
+    [ -z "$rc$ct" ] || set_state "$( [ -n "$ct" ] && echo write || echo think)"
+    if [ -n "$rc" ]; then
+      LAST_THINK+=$rc; nthink=$(( nthink + 1 ))
+      [ "$started" = 1 ] || printf '\r%s' "${D}💭 $(L "denkt nach" "thinking") … ${nthink}${RS}$E[K"
+    fi
+    if [ -n "$ct" ]; then
+      if [ "$started" = 0 ]; then started=1; [ "$nthink" -eq 0 ] || printf '\r%s' "$E[2K"; fi
+      feed "$ct"; LAST+=$ct
+    fi
+  done
+  exec 3<&-
+  GENERATING=0; GEN_PID=""
+  set_state idle
+  [ -z "$LINE" ] || finish_line
+  if [ -f "$WORK/reason" ]; then
+    STOPPED=1
+    case "$(cat "$WORK/reason")" in
+      ram*) warn "$(L "■ Abgebrochen: Arbeitsspeicher fast voll. Andere Apps schließen oder kleineres Modell wählen." "■ Stopped: memory almost full. Close other apps or choose the smaller model.")" ;;
+      hot*) warn "$(L "■ Abgebrochen: Akku zu heiß" "■ Stopped: battery too hot") ($(cut -d' ' -f2 "$WORK/reason") °C). $(L "Kurz abkühlen lassen." "Let it cool down.")" ;;
+    esac
+  elif [ "$STOPPED" = 1 ]; then warn "$(L "(gestoppt)" "(stopped)")"; fi
+  if [ "$fin" = length ] && [ "$STOPPED" = 0 ]; then
+    warn "$(L "(Antwort an der Längengrenze abgeschnitten. Schreib »weiter« oder stell in /settings eine längere Antwort ein.)" "(Answer cut at the length limit. Type »continue« or choose a longer answer in /settings.)")"
+  fi
+  if [ -z "$LAST" ]; then
+    [ "$STOPPED" = 1 ] || err "$(L "(keine Antwort – läuft das Modell noch? Log: ~/.syc/server.log)" "(no answer - is the model running? Log: ~/.syc/server.log)")"
+    jq '.messages |= .[:-1]' "$WORK/chat.json" > "$WORK/c2" && mv "$WORK/c2" "$WORK/chat.json"
+    return 1
+  fi
+  jq --arg a "$LAST" '.messages += [{role: "assistant", content: $a}]' "$WORK/chat.json" > "$WORK/c2" \
+    && mv "$WORK/c2" "$WORK/chat.json"
+  save_chat_state
+  local tail=""
+  [ -z "$speed" ] || tail="$(printf '%.1f' "$speed" 2>/dev/null) tok/s · "
+  [ "$nthink" -eq 0 ] || tail+="💭 /think · "
+  info "${tail}$(( SECONDS - t0 ))s"
+}
+
+# ---------------------------------------------------------------- commands
+clip() {   # stdin -> clipboard
+  local t; t=$(cat)
+  if command -v termux-clipboard-set >/dev/null 2>&1 && printf '%s' "$t" | termux-clipboard-set 2>/dev/null; then
+    info "$(L "In die Zwischenablage kopiert." "Copied to the clipboard.")"
+  else
+    mkdir -p "$EXP_DEFAULT"; printf '%s\n' "$t" > "$EXP_DEFAULT/clipboard.txt"
+    warn "$(L "Zwischenablage nicht verfügbar (Termux:API fehlt?). Gespeichert in ~/.syc/exports/clipboard.txt" \
+              "Clipboard not available (Termux:API missing?). Saved to ~/.syc/exports/clipboard.txt")"
+  fi
+}
+cmd_copy() {
+  [ -n "$LAST" ] || { info "$(L "Noch keine Antwort." "No answer yet.")"; return; }
+  if [ "${1:-}" = code ]; then
+    local c; c=$(awk '/^[[:space:]]*```/{f=!f; next} f' <<< "$LAST")
+    [ -n "$c" ] || { info "$(L "Kein Code in der letzten Antwort." "No code in the last answer.")"; return; }
+    printf '%s' "$c" | clip
+  else
+    printf '%s' "$LAST" | clip
+  fi
+}
+cmd_share() {
+  [ -n "$LAST" ] || { info "$(L "Noch keine Antwort." "No answer yet.")"; return; }
+  if command -v termux-share >/dev/null 2>&1; then
+    printf '%s' "$LAST" | termux-share -a send 2>/dev/null || err "termux-share failed"
+  else
+    warn "$(L "Teilen nicht verfügbar (Termux:API fehlt?)." "Sharing not available (Termux:API missing?).")"
+  fi
+}
+export_dir() {
+  local d=${CFG[export]}; [ -n "$d" ] || d=$EXP_DEFAULT
+  mkdir -p "$d" 2>"$WORK/mkdir.err" && [ -w "$d" ] && echo "$d"
+}
+cmd_save() {
+  local d f
+  [ "$(jq '.messages | length' "$WORK/chat.json")" -gt 0 ] || { info "$(L "Nichts zu speichern." "Nothing to save.")"; return; }
+  d=$(export_dir) || {
+    err "$(L "Ordner nicht beschreibbar:" "Folder not writable:") »${CFG[export]}«"
+    [ ! -s "$WORK/mkdir.err" ] || info "$(cat "$WORK/mkdir.err")"
+    info "$(L "Speicherzugriff erlauben: termux-setup-storage · Ordner ändern: /settings → 10" "Allow storage access: termux-setup-storage · Change folder: /settings → 10")"
+    return; }
+  f="$d/$(date '+%Y-%m-%d %H%M') ${APP_TITLE//\//-}.md"
+  jq -r --arg me "$(L "Du" "You")" --arg ai "${CFG[name]}" --arg t "$(date '+%d.%m.%Y %H:%M')" '
+    "# \(.title)\n\n*\($t)*\n\n" + ([.messages[] | "**\(if .role == "user" then $me else $ai end):**\n\n\(.content)\n"] | join("\n"))' \
+    "$WORK/chat.json" > "$f"
+  info "$(L "Gespeichert:" "Saved:") $f"
+}
+cmd_chats() {
+  local files f n=0 title when
+  mapfile -t files < <(ls -1t "$CHAT_DIR"/*.json 2>/dev/null | head -15)
+  [ "${#files[@]}" -gt 0 ] || { info "$(L "Noch keine gespeicherten Chats." "No saved chats yet.")"; return; }
+  for f in "${files[@]}"; do
+    n=$((n + 1)); title=$(jq -r '.title' "$f"); when=$(basename "$f" .json)
+    printf '  %s %s  %s\n' "${C1}$n${RS}" "${D}${when:6:2}.${when:4:2}. ${when:9:2}:${when:11:2}${RS}" "$title"
+  done
+  local c; c=$(ask "$(L "Nummer zum Öffnen (Enter = zurück): " "Number to open (Enter = back): ")")
+  [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$n" ] || return
+  f=${files[$((c - 1))]}
+  cp "$f" "$WORK/chat.json"; CHAT_ID=$(basename "$f" .json)
+  LAST=$(jq -r '[.messages[] | select(.role == "assistant")] | last | .content // ""' "$WORK/chat.json")
+  say ""; info "$(L "Weiter mit:" "Continuing:") $(jq -r .title "$WORK/chat.json")"
+  local last_q; last_q=$(jq -r '[.messages[] | select(.role == "user")] | last | .content // ""' "$WORK/chat.json")
+  [ -z "$last_q" ] || say "${B}${C2}› ${RS}${D}${last_q:0:200}${RS}"
+  if [ -n "$LAST" ]; then
+    printf '%s\n' "${B}${C1}● ${CFG[name]}${RS}"; IN_CODE=0
+    while IFS= read -r l; do render_line "$l"; printf '\n'; done <<< "$LAST"
+  fi
+}
+cmd_template() {
+  local names=() texts=() files=() f n=0 c line name text
+  while IFS=$'\t' read -r name text; do names+=("$name"); texts+=("$text"); files+=(""); done < <(builtin_templates)
+  for f in "$TPL_DIR"/*.txt; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f" .txt); name=${name#[0-9][0-9] }
+    names+=("$name"); texts+=("$(cat "$f")"); files+=("$f")
+  done
+  for (( n = 0; n < ${#names[@]}; n++ )); do
+    printf '  %s %s%s\n' "${C1}$(( n + 1 ))${RS}" "${names[$n]#!}" "$( [ -n "${files[$n]}" ] && printf ' %s' "${D}($(L "eigene" "own"))${RS}")"
+  done
+  printf '  %s %s\n' "${C1}+${RS}" "$(L "eigene Vorlage anlegen" "create your own template")"
+  printf '  %s %s\n' "${C1}-${RS}" "$(L "eigene Vorlage löschen" "delete your own template")"
+  c=$(ask "$(L "Auswahl (Enter = zurück): " "Choice (Enter = back): ")")
+  case "$c" in
+    "+")
+      name=$(ask "$(L "Name der Vorlage: " "Template name: ")")
+      [ -n "$name" ] || { info "$(L "Abgebrochen." "Cancelled.")"; return; }
+      say "$(L "Was soll die KI tun? Beispiel: Du bist ein Reiseplaner und machst Tagespläne." \
+               "What should the AI do? Example: You are a travel planner who makes day plans.")"
+      text=$(ask "$(L "Anweisung: " "Instruction: ")")
+      [ -n "$text" ] || { info "$(L "Abgebrochen, keine Anweisung." "Cancelled, no instruction.")"; return; }
+      mkdir -p "$TPL_DIR"; printf '%s\n' "$text" > "$TPL_DIR/${name//\//-}.txt"
+      info "$(L "Vorlage gespeichert:" "Template saved:") $name"
+      return ;;
+    "-")
+      c=$(ask "$(L "Nummer der eigenen Vorlage: " "Number of your template: ")")
+      if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#names[@]}" ] && [ -n "${files[$((c - 1))]}" ]; then
+        rm -f "${files[$((c - 1))]}"; info "$(L "Gelöscht." "Deleted.")"
+      else info "$(L "Nur eigene Vorlagen können gelöscht werden." "Only your own templates can be deleted.")"; fi
+      return ;;
+  esac
+  [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#names[@]}" ] || return
+  n=$(( c - 1 ))
+  if [[ "${names[$n]}" == '!'* ]]; then new_chat "${texts[$n]}" nolang; else new_chat "${texts[$n]}"; fi
+  info "$(L "Neuer Chat mit Vorlage:" "New chat with template:") ${names[$n]#!}"
+}
+cmd_settings() {
+  local c v
+  while :; do
+    say ""
+    say "${B}$(L "Einstellungen" "Settings")${RS}"
+    printf '  %s %s %s\n' "${C1}1${RS}" "$(pad "$(L "Name der KI" "AI name")" 22)" "${CFG[name]}"
+    printf '  %s %s %s\n' "${C1}2${RS}" "$(pad "$(L "Antwortsprache" "Answer language")" 22)" "$(answer_lang)"
+    printf '  %s %s %s\n' "${C1}3${RS}" "$(pad "$(L "Grundanweisung" "Base instruction")" 22)" "$(v=$(cat "$SYSFILE" 2>/dev/null); [ -n "$v" ] && printf '%s…' "${v:0:30}" || L "(Standard)" "(default)")"
+    printf '  %s %s %s\n' "${C1}4${RS}" "$(pad "$(L "Antwortlänge" "Answer length")" 22)" "${CFG[length]}"
+    printf '  %s %s %s\n' "${C1}5${RS}" "$(pad "$(L "Nachdenken" "Thinking")" 22)" "$( [ "${CFG[think]}" = 1 ] && L an on || L aus off)"
+    printf '  %s %s %s\n' "${C1}6${RS}" "$(pad "$(L "Modell" "Model")" 22)" "${CFG[model]} → $(pick_model)"
+    printf '  %s %s %s\n' "${C1}7${RS}" "$(pad "$(L "Kreativität" "Creativity")" 22)" "${CFG[temp]}"
+    printf '  %s %s %s\n' "${C1}8${RS}" "$(pad "$(L "Gedächtnis (Kontext)" "Memory (context)")" 22)" "${CFG[ctx]}"
+    printf '  %s %s %s\n' "${C1}9${RS}" "$(pad "$(L "Sprache der App" "App language")" 22)" "$UI"
+    printf '  %s %s %s\n' "${C1}10${RS}" "$(pad "$(L "Ordner für /save" "Folder for /save")" 22)" "${CFG[export]:-~/.syc/exports}"
+    printf '  %s %s %s\n' "${C1}11${RS}" "$(pad "$(L "RAM-Warnung" "RAM warning")" 22)" "$( [ "${CFG[ramcheck]}" = 1 ] && L an on || L aus off)"
+    printf '  %s %s %s\n' "${C1}12${RS}" "$(pad "$(L "Statuszeile oben" "Status line on top")" 22)" "$( [ "${CFG[statusbar]}" = 1 ] && L an on || L aus off)"
+    printf '  %s %s %s\n' "${C1}13${RS}" "$(pad "$(L "Hitze- und RAM-Schutz" "Heat and RAM guard")" 22)" "$( [ "${CFG[guard]}" = 1 ] && L an on || L aus off)"
+    printf '  %s %s %s\n' "${C1}14${RS}" "$(pad "$(L "Hitzegrenzen (Akku)" "Heat limits (battery)")" 22)" "$(L "Pause ab" "pause at") ${CFG[hotpause]}°C · Stop ${CFG[hotstop]}°C"
+    c=$(ask "$(L "Nummer (Enter = fertig): " "Number (Enter = done): ")")
+    case "$c" in
+      "") save_config
+          if [ -n "$STATUS_PID" ]; then stop_status; start_status; fi   # the status loop reads the new limits
+          return ;;
+      1) v=$(ask "$(L "Neuer Name: " "New name: ")"); [ -z "$v" ] || CFG[name]=$v ;;
+      2) v=$(ask "$(L "Sprache (z. B. Deutsch, English, Türkçe; leer = App-Sprache): " "Language (e.g. English, Deutsch, Español; empty = app language): ")"); CFG[lang]=$v ;;
+      3) say "$(L "Aktuell:" "Current:") ${D}$(cat "$SYSFILE" 2>/dev/null || default_system)${RS}"
+         v=$(ask "$(L "Neue Grundanweisung (Enter = behalten, - = Standard): " "New base instruction (Enter = keep, - = default): ")")
+         if [ "$v" = "-" ]; then rm -f "$SYSFILE"; elif [ -n "$v" ]; then printf '%s\n' "$v" > "$SYSFILE"; fi
+         info "$(L "Gilt ab dem nächsten neuen Chat (/new)." "Applies from the next new chat (/new).")" ;;
+      4) v=$(ask "short / normal / long / max: "); case "$v" in short|normal|long|max) CFG[length]=$v ;; esac ;;
+      5) [ "${CFG[think]}" = 1 ] && CFG[think]=0 || CFG[think]=1
+         info "$(L "Das Modell wird bei der nächsten Frage neu geladen." "The model reloads with the next question.")" ;;
+      6) for v in "${MODELS[@]}"; do IFS='|' read -r a _ _ _ n sz <<< "$v"; printf '  %s  %s, %s %s\n' "${C1}$a${RS}" "$n" "$sz" "$( [ -n "$(model_file "$a")" ] && L "(geladen)" "(downloaded)")"; done
+         info "$(L "e2b: schneller, braucht weniger RAM · e4b: bessere Antworten, langsamer" "e2b: faster, less RAM · e4b: better answers, slower")"
+         info "$(L "Arbeitsspeicher gesamt:" "Total memory:") $(mem_mb MemTotal) MB"
+         v=$(ask "auto / e2b / e4b: "); case "$v" in auto|e2b|e4b) CFG[model]=$v ;; esac ;;
+      7) v=$(ask "$(L "0.0 (genau) bis 1.5 (kreativ): " "0.0 (precise) to 1.5 (creative): ")")
+         [[ "$v" =~ ^(0(\.[0-9]+)?|1(\.[0-5])?)$ ]] && CFG[temp]=$v ;;
+      8) v=$(ask "4096 / 8192 / 16384 / 32768: ")
+         case "$v" in 4096|8192|16384|32768) CFG[ctx]=$v
+           info "$(L "Mehr Gedächtnis braucht mehr RAM und macht lange Chats langsamer." "More memory needs more RAM and makes long chats slower.")" ;; esac ;;
+      9) [ "$UI" = de ] && UI=en || UI=de; CFG[ui]=$UI ;;
+      10) v=$(ask "$(L "Ordner (z. B. /storage/emulated/0/Documents; leer = Standard): " "Folder (e.g. /storage/emulated/0/Documents; empty = default): ")")
+          v=$(printf '%s' "$v" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g'); CFG[export]=$v ;;
+      11) [ "${CFG[ramcheck]}" = 1 ] && CFG[ramcheck]=0 || CFG[ramcheck]=1 ;;
+      12) if [ "${CFG[statusbar]}" = 1 ]; then CFG[statusbar]=0; stop_status; else CFG[statusbar]=1; start_status; fi ;;
+      13) [ "${CFG[guard]}" = 1 ] && CFG[guard]=0 || CFG[guard]=1
+          [ "${CFG[guard]}" = 1 ] || warn "$(L "Schutz aus: Das Handy kann sehr heiß werden." "Guard off: the phone can get very hot.")" ;;
+      14) v=$(ask "$(L "Pause ab °C (Enter = " "Pause at °C (Enter = ")${CFG[hotpause]}): "); [[ "$v" =~ ^[0-9]{2}$ ]] && CFG[hotpause]=$v
+          v=$(ask "$(L "Stopp ab °C (Enter = " "Stop at °C (Enter = ")${CFG[hotstop]}): "); [[ "$v" =~ ^[0-9]{2}$ ]] && CFG[hotstop]=$v
+          [ "${CFG[hotstop]}" -gt "${CFG[hotpause]}" ] || CFG[hotstop]=$(( ${CFG[hotpause]} + 2 ))
+          info "$(L "Gemessen wird die Akku-Temperatur, der Prozessor ist für Apps gesperrt." "This is the battery temperature, the processor sensor is locked for apps.")" ;;
+    esac
+    save_config
+  done
+}
+cmd_reset() {
+  local c
+  say ""
+  say "${B}${C3}Reset${RS}"
+  say "  ${C1}1${RS} $(L "Einstellungen auf Standard" "Settings to default")"
+  say "  ${C1}2${RS} $(L "Alle gespeicherten Chats löschen" "Delete all saved chats")"
+  say "  ${C1}3${RS} $(L "Alles zurücksetzen (Einstellungen, Chats, Vorlagen; Modelle bleiben)" "Reset everything (settings, chats, templates; models stay)")"
+  say "  ${C1}4${RS} $(L "Heruntergeladene Modelle löschen (Speicher frei machen)" "Delete downloaded models (free storage)")"
+  c=$(ask "$(L "Auswahl (Enter = abbrechen): " "Choice (Enter = cancel): ")")
+  case "$c" in 1|2|3|4) ;; *) return ;; esac
+  [ "$(ask "$(L "Wirklich? Tippe RESET: " "Sure? Type RESET: ")")" = RESET ] || { info "$(L "Abgebrochen." "Cancelled.")"; return; }
+  case "$c" in
+    1) stop_server; rm -f "$CONF" "$SYSFILE" "$CHAT_PID"; exec "$0" ;;
+    2) rm -f "$CHAT_DIR"/*.json; new_chat; info "$(L "Chats gelöscht." "Chats deleted.")" ;;
+    3) stop_server; rm -rf "$CONF" "$SYSFILE" "$TPL_DIR" "$CHAT_DIR" "$EXP_DEFAULT" "$CHAT_PID"; exec "$0" ;;
+    4) stop_server
+       local m repo; for m in "${MODELS[@]}"; do IFS='|' read -r _ repo _ <<< "$m"; rm -rf "$HOME/.cache/huggingface/hub/models--${repo//\//--}"; done
+       info "$(L "Modelle gelöscht. Beim nächsten Start werden sie neu geladen." "Models deleted. They download again on the next start.")" ;;
+  esac
+}
+cmd_paste() {
+  local l t=""
+  info "$(L "Text einfügen. Zum Senden eine Zeile nur mit einem Punkt . eingeben." "Paste your text. To send, enter a line with only a dot .")"
+  while IFS= read -r l; do [ "$l" = "." ] && break; t+=$l$'\n'; done
+  [ -n "${t//[[:space:]]/}" ] && send "${t%$'\n'}"
+}
+cmd_about() {
+  say ""
+  say "${B}${C1}${APP_TITLE}${RS} ${D}v${SYC_VERSION}${RS}"
+  say "$(L "Lokale KI im Terminal. Nach dem Modell-Download verlässt nichts, was du schreibst, das Handy." \
+           "Local AI in the terminal. After the model download, nothing you type leaves the phone.")"
+  say "$(L "Verbindungen nur zu: Hugging Face (Modell-Download), Termux-Paketquellen und ${SITE_URL#https://} (Installation, /update)." \
+           "Connections only to: Hugging Face (model download), Termux package servers and ${SITE_URL#https://} (install, /update).")"
+  say "$(L "Datenschutz:" "Privacy:") ${C1}${SITE_URL}/PRIVACY.md${RS}"
+  say "$(L "Impressum:" "Legal notice:") ${C1}${LEGAL_URL}${RS}"
+  say "$(L "Quelltext:" "Source code:") ${D}${SITE_URL}/syc${RS}"
+}
+cmd_privacy() {
+  local u="$SITE_URL/PRIVACY.md"
+  info "$u"
+  command -v termux-open-url >/dev/null 2>&1 && termux-open-url "$u" 2>/dev/null || true
+}
+help() {
+  local items=(
+    "/new|$(L "neuer Chat" "new chat")"            "/chats|$(L "alte Chats" "old chats")"
+    "/t|$(L "Vorlagen" "templates")"               "/p|$(L "langen Text einfügen" "paste long text")"
+    "/copy|$(L "Antwort kopieren" "copy answer")"  "/copy code|$(L "nur Code" "code only")"
+    "/share|$(L "teilen" "share")"                 "/save|$(L "als Datei" "as file")"
+    "/think|$(L "Gedanken zeigen" "show thoughts")" "/settings|$(L "Einstellungen" "settings")"
+    "/reset|Reset"                                  "/about|$(L "Info, Datenschutz" "info, privacy")"
+    "/update|$(L "neue Version holen" "get new version")"
+    "/exit|$(L "beenden" "quit")"
+  )
+  local i k t w; w=$(cols)
+  for (( i = 0; i < ${#items[@]}; i++ )); do
+    k=${items[$i]%%|*}; t=${items[$i]#*|}
+    printf '%s' "${C1}$(pad "$k" 11)${RS}${D}$(pad "$t" 20)${RS}"
+    if [ "$w" -lt 62 ] || [ $(( i % 2 )) -eq 1 ]; then printf '\n'; fi
+  done
+  [ "$w" -lt 62 ] || [ $(( ${#items[@]} % 2 )) -eq 0 ] || printf '\n'
+}
+banner() {
+  clear
+  [ "${CFG[statusbar]}" != 1 ] || printf '\n'
+  local w; w=$(cols)
+  say "${B}${C1}  ┌─────────────┐${RS}"
+  say "${B}${C1}  │${RS}${B}    typ/e    ${C1}│${RS}  ${D}$(L "lokale KI" "local AI") · v${SYC_VERSION}${RS}"
+  say "${B}${C1}  └─────────────┘${RS}  ${D}by s/c · sycore.dev${RS}"
+  say ""
+}
+
+# ---------------------------------------------------------------- update / uninstall
+self_path() { command -v syc 2>/dev/null || echo "$0"; }
+do_update() {   # download the newest version from SITE_URL and replace this file
+  local new tmp me
+  new=$(curl -fsSL --max-time 20 "$SITE_URL/version" 2>/dev/null | tr -d '[:space:]')
+  if [ -z "$new" ]; then err "$(L "Update-Server nicht erreichbar." "Update server not reachable.")"; return 1; fi
+  if [ "$new" = "$SYC_VERSION" ]; then info "$(L "Du hast die neueste Version" "You have the newest version") ($SYC_VERSION)."; return 0; fi
+  say "$(L "Neue Version" "New version"): $new ($(L "installiert" "installed"): $SYC_VERSION)"
+  say "$(L "Änderungen:" "Changes:") $SITE_URL/CHANGELOG.md"
+  [ "$(ask "$(L "Jetzt aktualisieren? (j/N) " "Update now? (y/N) ")")" = "$(L j y)" ] || return 0
+  me=$(self_path); tmp="$me.new"
+  if ! curl -fsSL --max-time 60 "$SITE_URL/syc" -o "$tmp" || ! head -c 200 "$tmp" | grep -q 'bash' || ! bash -n "$tmp"; then
+    rm -f "$tmp"; err "$(L "Download fehlgeschlagen, nichts geändert." "Download failed, nothing changed.")"; return 1
+  fi
+  chmod +x "$tmp" && mv -f "$tmp" "$me"
+  info "$(L "Aktualisiert. Bitte typ/e neu starten:" "Updated. Please restart typ/e:") syc"
+  exit 0
+}
+do_uninstall() {
+  local me m repo
+  me=$(self_path)
+  say "$(L "typ/e entfernen:" "Remove typ/e:") $me"
+  [ "$(ask "$(L "Wirklich? (j/N) " "Sure? (y/N) ")")" = "$(L j y)" ] || return 0
+  if [ "$(ask "$(L "Auch Chats, Einstellungen und Vorlagen löschen (~/.syc)? (j/N) " "Also delete chats, settings and templates (~/.syc)? (y/N) ")")" = "$(L j y)" ]; then rm -rf "$DATA"; fi
+  if [ "$(ask "$(L "Auch die heruntergeladenen Modelle löschen? (j/N) " "Also delete the downloaded models? (y/N) ")")" = "$(L j y)" ]; then
+    for m in "${MODELS[@]}"; do IFS='|' read -r _ repo _ <<< "$m"; rm -rf "$HOME/.cache/huggingface/hub/models--${repo//\//--}"; done
+  fi
+  rm -f "$me"
+  say "$(L "Entfernt. Die Termux-Pakete (llama-cpp, jq) bleiben installiert." "Removed. The Termux packages (llama-cpp, jq) stay installed.")"
+}
+
+# ---------------------------------------------------------------- start
+main() {
+  case "${1:-}" in
+    --version|-v) echo "typ/e $SYC_VERSION"; exit 0 ;;
+    --update)     load_config; UI=${CFG[ui]:-en}; do_update; exit $? ;;
+    --uninstall)  load_config; UI=${CFG[ui]:-en}; do_uninstall; exit 0 ;;
+    --help|-h)    echo "syc            start typ/e"; echo "syc --update   get the newest version"
+                  echo "syc --uninstall remove typ/e"; echo "syc --version  show the version"; exit 0 ;;
+  esac
+  if [ ! -t 0 ]; then echo "Start typ/e in the Termux window: syc"; exit 1; fi
+  for c in llama-server jq curl; do
+    command -v "$c" >/dev/null 2>&1 || { echo "Missing: $c  ->  pkg install llama-cpp jq curl"; exit 1; }
+  done
+  mkdir -p "$DATA" "$CHAT_DIR"
+  load_config
+  if [ -z "${CFG[ui]}" ]; then
+    local l; IFS= read -r -p "Sprache / Language:  1 = Deutsch   2 = English  › " l
+    case "$l" in 2|e*|E*) CFG[ui]=en ;; *) CFG[ui]=de ;; esac
+  fi
+  UI=${CFG[ui]}
+  [ -f "$CONF" ] || save_config
+  make_templates
+  if [ -f "$HOME/.rundbrief_llm.pid" ] && kill -0 "$(cat "$HOME/.rundbrief_llm.pid")" 2>/dev/null; then
+    echo "$(L "Ein anderes Skript nutzt das Modell gerade. Bitte gleich nochmal versuchen." "Another script is using the model right now. Try again shortly.")"
+    exit 1
+  fi
+  WORK=$(mktemp -d)
+  trap 'stop_status; stop_server; rm -rf "$WORK" "$CHAT_PID"; command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock; printf "%s\n" "${RS}"' EXIT
+  trap on_int INT
+  echo $$ > "$CHAT_PID"
+  command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+
+  set -o history 2>/dev/null; unset HISTFILE
+  banner
+  set_state load
+  start_status
+  start_server || exit 1
+  say ""
+  info "$(L "/help = alle Befehle · /t = Vorlagen · /settings" "/help = all commands · /t = templates · /settings")"
+  new_chat
+  local q
+  while :; do
+    printf '\n'
+    IFS= read -r -e -p $'\001'"${B}${C2}"$'\002''› '$'\001'"${RS}"$'\002' q || { [ "$GENERATING" = 1 ] || break; continue; }
+    [ -n "${q//[[:space:]]/}" ] || continue
+    history -s "$q" 2>/dev/null
+    case "$q" in
+      /exit|/quit|/q) break ;;
+      /help|/h|"/?") help ;;
+      /new|/n)     new_chat; info "$(L "Neuer Chat." "New chat.")" ;;
+      /chats)      cmd_chats ;;
+      /t|/template|/vorlage) cmd_template ;;
+      /copy)       cmd_copy ;;
+      "/copy code") cmd_copy code ;;
+      /share)      cmd_share ;;
+      /save)       cmd_save ;;
+      /p|/paste)   cmd_paste ;;
+      /think)      if [ -n "$LAST_THINK" ]; then say "${D}${I}${LAST_THINK}${RS}"; else info "$(L "Keine Gedanken (Nachdenken in /settings einschalten)." "No thoughts (switch on thinking in /settings).")"; fi ;;
+      /settings|/s) cmd_settings ;;
+      /reset)      cmd_reset ;;
+      /about)      cmd_about ;;
+      /update)     do_update ;;
+      /privacy|/datenschutz) cmd_privacy ;;
+      /*)          info "$(L "Unbekannter Befehl. /help zeigt alle." "Unknown command. /help shows all.")" ;;
+      *)           send "$q" ;;
+    esac
+  done
+}
+main "$@"
