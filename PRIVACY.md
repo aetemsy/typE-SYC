@@ -8,10 +8,11 @@ typ/e runs an AI model **completely on your phone**. It has no server of its own
 
 | When | Connection to | What is sent |
 |---|---|---|
-| Installation | `type.lab.sycore.dev` (Cloudflare) | A normal web request to download the installer and the app. Cloudflare may log technical data such as your IP address. |
+| Visiting the website | `type.lab.sycore.dev` (Cloudflare) | A normal web request. Cloudflare may log technical data such as your IP address. The page loads nothing from other servers. |
+| Installation | `type-sy.pages.dev` (Cloudflare Pages) | A normal web request to download the installer and the app. Cloudflare may log technical data such as your IP address. |
 | Installation | Termux package servers | Download of the packages `llama-cpp`, `jq`, `curl`. |
 | First start | Hugging Face (`huggingface.co`) | Download of the AI model (Gemma 4 by Google, Apache 2.0 license). Hugging Face may log technical data such as your IP address. |
-| `/update` or `syc --update` | `type.lab.sycore.dev` (Cloudflare) | Check for a new version and download it. Only when you start it. |
+| `/update` or `syc --update` | `type-sy.pages.dev` (Cloudflare Pages) | Check for a new version and download it. Only when you start it. |
 
 ## What never leaves your phone
 
@@ -45,10 +46,11 @@ typ/e führt ein KI-Modell **vollständig auf deinem Handy** aus. Es gibt keinen
 
 | Wann | Verbindung zu | Was gesendet wird |
 |---|---|---|
-| Installation | `type.lab.sycore.dev` (Cloudflare) | Eine normale Web-Anfrage, um Installer und App zu laden. Cloudflare kann technische Daten wie deine IP-Adresse protokollieren. |
+| Aufruf der Webseite | `type.lab.sycore.dev` (Cloudflare) | Eine normale Web-Anfrage. Cloudflare kann technische Daten wie deine IP-Adresse protokollieren. Die Seite lädt nichts von fremden Servern. |
+| Installation | `type-sy.pages.dev` (Cloudflare Pages) | Eine normale Web-Anfrage, um Installer und App zu laden. Cloudflare kann technische Daten wie deine IP-Adresse protokollieren. |
 | Installation | Termux-Paketserver | Download der Pakete `llama-cpp`, `jq`, `curl`. |
 | Erster Start | Hugging Face (`huggingface.co`) | Download des KI-Modells (Gemma 4 von Google, Lizenz Apache 2.0). Hugging Face kann technische Daten wie deine IP-Adresse protokollieren. |
-| `/update` oder `syc --update` | `type.lab.sycore.dev` (Cloudflare) | Prüfen auf eine neue Version und Download. Nur wenn du es startest. |
+| `/update` oder `syc --update` | `type-sy.pages.dev` (Cloudflare Pages) | Prüfen auf eine neue Version und Download. Nur wenn du es startest. |
 
 ### Was dein Handy nie verlässt
 

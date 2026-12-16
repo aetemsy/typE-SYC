@@ -1,13 +1,14 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # typ/e - a local AI chat for Termux (by s/c, sycore.dev)
 # Runs a Gemma model completely on the phone with llama.cpp. After the model download,
-# nothing you type leaves the phone. Privacy notes: SITE_URL/PRIVACY.md
+# nothing you type leaves the phone. Privacy notes: WEB_URL/PRIVACY.md
 #
 # Start: syc        Commands inside the chat: /help
 
 SYC_VERSION="0.3.0"
 APP_TITLE="typ/e"
-SITE_URL="https://type.lab.sycore.dev"                     # install.sh, syc, version, PRIVACY.md are served here
+SITE_URL="https://type-sy.pages.dev"                        # downloads: install.sh, syc, version (no bot check here)
+WEB_URL="https://type.lab.sycore.dev"                      # website and privacy notes for people
 LEGAL_URL="https://sycore.dev/legal"                         # legal notice (Impressum)
 
 set -uo pipefail
@@ -704,12 +705,12 @@ cmd_about() {
            "Local AI in the terminal. After the model download, nothing you type leaves the phone.")"
   say "$(L "Verbindungen nur zu: Hugging Face (Modell-Download), Termux-Paketquellen und ${SITE_URL#https://} (Installation, /update)." \
            "Connections only to: Hugging Face (model download), Termux package servers and ${SITE_URL#https://} (install, /update).")"
-  say "$(L "Datenschutz:" "Privacy:") ${C1}${SITE_URL}/PRIVACY.md${RS}"
+  say "$(L "Datenschutz:" "Privacy:") ${C1}${WEB_URL}/PRIVACY.md${RS}"
   say "$(L "Impressum:" "Legal notice:") ${C1}${LEGAL_URL}${RS}"
   say "$(L "Quelltext:" "Source code:") ${D}${SITE_URL}/syc${RS}"
 }
 cmd_privacy() {
-  local u="$SITE_URL/PRIVACY.md"
+  local u="$WEB_URL/PRIVACY.md"
   info "$u"
   command -v termux-open-url >/dev/null 2>&1 && termux-open-url "$u" 2>/dev/null || true
 }
@@ -750,7 +751,7 @@ do_update() {   # download the newest version from SITE_URL and replace this fil
   if [ -z "$new" ]; then err "$(L "Update-Server nicht erreichbar." "Update server not reachable.")"; return 1; fi
   if [ "$new" = "$SYC_VERSION" ]; then info "$(L "Du hast die neueste Version" "You have the newest version") ($SYC_VERSION)."; return 0; fi
   say "$(L "Neue Version" "New version"): $new ($(L "installiert" "installed"): $SYC_VERSION)"
-  say "$(L "Änderungen:" "Changes:") $SITE_URL/CHANGELOG.md"
+  say "$(L "Änderungen:" "Changes:") $WEB_URL/CHANGELOG.md"
   [ "$(ask "$(L "Jetzt aktualisieren? (j/N) " "Update now? (y/N) ")")" = "$(L j y)" ] || return 0
   me=$(self_path); tmp="$me.new"
   if ! curl -fsSL --max-time 60 "$SITE_URL/syc" -o "$tmp" || ! head -c 200 "$tmp" | grep -q 'bash' || ! bash -n "$tmp"; then

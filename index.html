@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
 <title>typ/e</title>
-<meta name="description" content="typ/e: KI-Chat für Termux. Läuft auf dem Handy, ohne Cloud.">
+<meta name="description" content="typ/e: AI chat for Termux. Runs on your phone, no cloud.">
 <!-- loads nothing from other servers -->
 <style>
   html { -webkit-text-size-adjust: 100%; background: #000; }
@@ -69,7 +69,7 @@ No cloud, no account, no tracking.</span>
   var root = document.documentElement;
   function set(l) { root.lang = l; try { localStorage.setItem('type-lang', l); } catch (e) {} }
   var s = null; try { s = localStorage.getItem('type-lang'); } catch (e) {}
-  set(s || ((navigator.language || '').toLowerCase().indexOf('de') === 0 ? 'de' : 'en'));
+  set(s || "en");
   document.querySelectorAll('[data-set]').forEach(function (b) { b.onclick = function () { set(b.dataset.set); }; });
   var btn = document.getElementById('copy');
   btn.onclick = function () {

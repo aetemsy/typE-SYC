@@ -17,12 +17,12 @@ Runs Google's Gemma 4 model completely on your phone with [llama.cpp](https://gi
 In [Termux](https://play.google.com/store/apps/details?id=com.termux):
 
 ```
-curl -fsSL https://type.lab.sycore.dev/install.sh | bash
+curl -fsSL https://type-sy.pages.dev/install.sh | bash
 ```
 
-Then start with `syc`. On the first start the model is downloaded once from Hugging Face (Wi-Fi recommended).
+Then start with `syc`. On the first start the model is downloaded once from Hugging Face (Wi-Fi recommended). Website: [https://type.lab.sycore.dev](https://type.lab.sycore.dev)
 
-Want to read the installer first? Open [https://type.lab.sycore.dev/install.sh](https://type.lab.sycore.dev/install.sh). The whole app is one readable file: [https://type.lab.sycore.dev/syc](https://type.lab.sycore.dev/syc).
+Want to read the installer first? Open [https://type-sy.pages.dev/install.sh](https://type-sy.pages.dev/install.sh). The whole app is one readable file: [https://type-sy.pages.dev/syc](https://type-sy.pages.dev/syc).
 
 ## Features
 
@@ -72,10 +72,10 @@ The app: [Apache License 2.0](LICENSE), provided "as is", without warranty or li
 In Termux:
 
 ```
-curl -fsSL https://type.lab.sycore.dev/install.sh | bash
+curl -fsSL https://type-sy.pages.dev/install.sh | bash
 ```
 
-Danach mit `syc` starten. Beim ersten Start wird das Modell einmalig von Hugging Face geladen (am besten im WLAN). Den Installer kannst du vorher lesen: [https://type.lab.sycore.dev/install.sh](https://type.lab.sycore.dev/install.sh).
+Danach mit `syc` starten. Beim ersten Start wird das Modell einmalig von Hugging Face geladen (am besten im WLAN). Den Installer kannst du vorher lesen: [https://type-sy.pages.dev/install.sh](https://type-sy.pages.dev/install.sh).
 
 ### Funktionen
 

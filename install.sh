@@ -1,10 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # typ/e installer - local AI chat for Termux (by s/c, sycore.dev)
-# Usage:  curl -fsSL https://type.lab.sycore.dev/install.sh | bash
+# Usage:  curl -fsSL https://type-sy.pages.dev/install.sh | bash
 # Privacy: https://type.lab.sycore.dev/PRIVACY.md · Legal notice: https://sycore.dev/legal
 set -euo pipefail
 
-SITE="https://type.lab.sycore.dev"
+SITE="https://type-sy.pages.dev"
+WEB="https://type.lab.sycore.dev"
 LEGAL="https://sycore.dev/legal"
 
 B=$'\e[1m'; C=$'\e[38;5;81m'; D=$'\e[2m'; R=$'\e[38;5;203m'; RS=$'\e[0m'
@@ -13,7 +14,7 @@ fail() { printf '%s\n' "${R}$*${RS}"; exit 1; }
 
 say ""
 say "${B}${C}  typ/e${RS}  ${D}local AI for Termux · by s/c${RS}"
-say "${D}  Privacy: $SITE/PRIVACY.md · Legal: $LEGAL${RS}"
+say "${D}  Privacy: $WEB/PRIVACY.md · Legal: $LEGAL${RS}"
 say ""
 
 [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] && command -v pkg >/dev/null 2>&1 \
